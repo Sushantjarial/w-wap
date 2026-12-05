@@ -2,4 +2,27 @@
 
 # w-wap
 
-Created in [T3 Code](https://t3.codes).
+A macOS app that turns text you write, or lines from a song, into your wallpaper.
+
+- **Write:** type or paste anything, with an optional credit line under it.
+- **Song lyrics:** search any song (lyrics from [LRCLIB](https://lrclib.net)), click the line to start from, and pick how many lines to use. Shift-click to end the selection. Adds a "Song — Artist" credit if you want.
+- **Placement:** drag the text anywhere on the preview, or snap it with the 3×3 position grid. Text size and width sliders. Text shrinks automatically if it wouldn't fit.
+- **Backgrounds:** 13 black/dark themes plus a few color ones, custom colors and gradients, or your own photo (pick it or drop it on the preview) with darken and blur sliders and a text shadow.
+- **Set as wallpaper** (⌘↩) applies it to every display. Restore original wallpaper puts back what you had.
+
+It lives in the menu bar. Closing the editor keeps it running; reopen it from the menu bar icon.
+
+Requires macOS 13+. Builds with just the Xcode Command Line Tools.
+
+## Build
+
+```sh
+make app       # build/w-wap.app
+make install   # copy to ~/Applications and launch
+make test
+```
+
+## Notes
+
+- macOS only sets the wallpaper on the active Space, so w-wap reapplies it when you switch Spaces.
+- Wallpaper images and imported photos are stored in `~/Library/Application Support/w-wap/`.

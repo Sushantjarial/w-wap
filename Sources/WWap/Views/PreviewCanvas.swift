@@ -11,8 +11,32 @@ struct PreviewCanvas: View {
     @State private var dragOffset: CGSize?
     @State private var hovering = false
     @State private var dropTargeted = false
+    @State private var rendered = Rendered()
+    @State private var lastKey: Key?
+
+    /// Everything the preview image depends on.
+    private struct Key: Equatable {
+        var content: WallpaperContent
+        var caption: String?
+        var design: WallpaperDesign
+        var pixels: CGSize
+    }
+
+    private struct Rendered {
+        var image: CGImage?
+        var block: CGRect?   // in view points, top-left origin
+    }
 
     private var screenSize: CGSize { NSScreen.main?.frame.size ?? CGSize(width: 1512, height: 982) }
+
+    private func render(_ key: Key) {
+        let (image, layout) = WallpaperRenderer.renderWithLayout(content: key.content, caption: key.caption,
+                                                                 design: key.design, pixelSize: key.pixels)
+        rendered = Rendered(image: image, block: layout.map {
+            CGRect(x: $0.block.minX / 2, y: $0.block.minY / 2, width: $0.block.width / 2, height: $0.block.height / 2)
+        })
+        lastKey = key
+    }
 
     var body: some View {
         let height = (width * screenSize.height / screenSize.width).rounded()
@@ -21,9 +45,9 @@ struct PreviewCanvas: View {
         let caption = settings.caption.isEmpty ? nil : settings.caption
         // Render at 2x. Fonts scale with height, so this matches the real wallpaper's layout.
         let pixels = CGSize(width: width * 2, height: height * 2)
-        let image = WallpaperRenderer.render(text: settings.text, caption: caption, design: settings.design, pixelSize: pixels)
-        let layout = WallpaperRenderer.layout(text: settings.text, caption: caption, design: settings.design, pixelSize: pixels)
-        let block = layout.map { CGRect(x: $0.block.minX / 2, y: $0.block.minY / 2, width: $0.block.width / 2, height: $0.block.height / 2) }
+        let key = Key(content: model.content, caption: caption, design: settings.design, pixels: pixels)
+        let image = rendered.image
+        let block = rendered.block
 
         ZStack(alignment: .topLeading) {
             if let image {
@@ -53,6 +77,15 @@ struct PreviewCanvas: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.3)))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .task(id: key) {
+            // Typing waits for a short pause before redrawing so keystrokes stay snappy;
+            // style and position changes (like dragging the text) redraw right away.
+            if let lastKey, lastKey.content != key.content || lastKey.caption != key.caption {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                if Task.isCancelled { return }
+            }
+            render(key)
+        }
         .gesture(
             DragGesture(minimumDistance: 1)
                 .onChanged { value in

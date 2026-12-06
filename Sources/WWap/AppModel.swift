@@ -3,15 +3,45 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import WWapCore
 
+enum WriteMode: String, Codable, CaseIterable, Identifiable {
+    case text = "Text"
+    case list = "List"
+    var id: String { rawValue }
+}
+
 struct Settings: Codable, Equatable {
     var text = "Write something here.\nIt becomes your wallpaper."
     /// Small credit line under the text, e.g. "Yellow — Coldplay". Empty means none.
     var caption = ""
     var design = WallpaperDesign()
+    var writeMode = WriteMode.text
+    var list = ListContent.example
+    /// Whether the wallpaper on screen is the list, so ticking items updates it.
+    var wallpaperShowsList = false
+    /// Day (yyyy-MM-dd) the wallpaper was last drawn and the checklist last reset.
+    var lastAppliedDay = ""
+    var lastResetDay = ""
+
+    init() {}
+
+    // Decode field by field so settings saved by older versions still load.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Settings()
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? d.text
+        caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? d.caption
+        design = try c.decodeIfPresent(WallpaperDesign.self, forKey: .design) ?? d.design
+        writeMode = try c.decodeIfPresent(WriteMode.self, forKey: .writeMode) ?? d.writeMode
+        list = try c.decodeIfPresent(ListContent.self, forKey: .list) ?? d.list
+        wallpaperShowsList = try c.decodeIfPresent(Bool.self, forKey: .wallpaperShowsList) ?? d.wallpaperShowsList
+        lastAppliedDay = try c.decodeIfPresent(String.self, forKey: .lastAppliedDay) ?? d.lastAppliedDay
+        lastResetDay = try c.decodeIfPresent(String.self, forKey: .lastResetDay) ?? d.lastResetDay
+    }
 }
 
 enum Tab: String, CaseIterable, Identifiable {
-    case write = "Write"
+    case text = "Text"
+    case goals = "Goals"
     case lyrics = "Song lyrics"
     var id: String { rawValue }
 }
@@ -19,7 +49,16 @@ enum Tab: String, CaseIterable, Identifiable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var settings: Settings { didSet { save() } }
-    @Published var tab: Tab = .write
+    /// Switching to Text or Goals also switches what the wallpaper shows.
+    @Published var tab: Tab = .text {
+        didSet {
+            switch tab {
+            case .text: settings.writeMode = .text
+            case .goals: settings.writeMode = .list
+            case .lyrics: break   // lyrics switch to text once you pick lines
+            }
+        }
+    }
     @Published var errorMessage: String?
     @Published var confirmation: String?
     @Published private(set) var canRestore = false
@@ -47,6 +86,7 @@ final class AppModel: ObservableObject {
     private let lrclib = LRCLibClient()
     private var searchTask: Task<Void, Never>?
     private var confirmationTask: Task<Void, Never>?
+    private var dayObservers: [Task<Void, Never>] = []
 
     private static let settingsKey = "settings.v2"
 
@@ -58,19 +98,41 @@ final class AppModel: ObservableObject {
             settings = Settings()
         }
         canRestore = wallpaper.hasOriginals
+        tab = settings.writeMode == .list ? .goals : .text
+
+        // Roll the list over to a new day at midnight, after waking, and on launch.
+        dayObservers.append(Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) {
+                self?.checkNewDay()
+            }
+        })
+        dayObservers.append(Task { @MainActor [weak self] in
+            for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification) {
+                self?.checkNewDay()
+            }
+        })
+        checkNewDay()
     }
 
-    var hasText: Bool { !settings.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// What the editor is showing right now.
+    var content: WallpaperContent {
+        // Date is day-precision so the content only "changes" when the day does.
+        settings.writeMode == .list ? .list(settings.list, date: Calendar.current.startOfDay(for: Date())) : .text(settings.text)
+    }
+
+    var hasText: Bool { !content.isEmpty }
 
     // MARK: Wallpaper
 
     func setWallpaper() {
         do {
             try wallpaper.apply(WallpaperManager.Request(
-                text: settings.text,
+                content: content,
                 caption: settings.caption.isEmpty ? nil : settings.caption,
                 design: settings.design
             ))
+            settings.wallpaperShowsList = settings.writeMode == .list
+            settings.lastAppliedDay = Self.today()
             errorMessage = nil
             canRestore = wallpaper.hasOriginals
             flash("Wallpaper set")
@@ -81,6 +143,7 @@ final class AppModel: ObservableObject {
 
     func restoreOriginalWallpaper() {
         wallpaper.restoreOriginals()
+        settings.wallpaperShowsList = false
         canRestore = false
         flash("Original wallpaper restored")
     }
@@ -170,8 +233,88 @@ final class AppModel: ObservableObject {
         guard let song else { return }
         let lines = song.excerpt(from: selectionStart, count: selectionCount)
         guard !lines.isEmpty else { return }
+        settings.writeMode = .text
         settings.text = lines.joined(separator: "\n")
         settings.caption = addSongCredit ? "\(song.title) — \(song.artist)" : ""
+    }
+
+    // MARK: List
+
+    func toggleItem(_ id: UUID) {
+        guard let i = settings.list.items.firstIndex(where: { $0.id == id }) else { return }
+        settings.list.items[i].done.toggle()
+        refreshListWallpaper()
+    }
+
+    /// Appends a goal. Returns false for blank text.
+    @discardableResult
+    func addItem(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        settings.list.items.append(ListItem(text: trimmed))
+        return true
+    }
+
+    func removeItem(_ id: UUID) {
+        settings.list.items.removeAll { $0.id == id }
+        refreshListWallpaper()
+    }
+
+    func moveItem(_ id: UUID, by offset: Int) {
+        guard let i = settings.list.items.firstIndex(where: { $0.id == id }) else { return }
+        let j = i + offset
+        guard settings.list.items.indices.contains(j) else { return }
+        settings.list.items.swapAt(i, j)
+    }
+
+    /// Drops goals whose text was erased, e.g. after editing one down to nothing.
+    func removeBlankItems() {
+        settings.list.items.removeAll { $0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    var doneCount: Int { settings.list.items.filter(\.done).count }
+
+    func clearDone() {
+        settings.list.items.removeAll(where: \.done)
+        refreshListWallpaper()
+    }
+
+    func uncheckAll() {
+        for i in settings.list.items.indices { settings.list.items[i].done = false }
+        refreshListWallpaper()
+    }
+
+    var checklistItems: [ListItem] {
+        settings.list.kind == .checklist ? settings.list.items.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty } : []
+    }
+
+    /// Ticking a goal off updates the wallpaper right away when it's showing the list.
+    private func refreshListWallpaper() {
+        guard settings.wallpaperShowsList, settings.writeMode == .list else { return }
+        setWallpaper()
+    }
+
+    private func checkNewDay() {
+        let today = Self.today()
+        var changed = false
+        if settings.list.resetDaily, settings.lastResetDay != today {
+            if settings.list.items.contains(where: \.done) {
+                for i in settings.list.items.indices { settings.list.items[i].done = false }
+                changed = true
+            }
+            settings.lastResetDay = today
+        }
+        // Redraw so the date (and any reset ticks) are current.
+        if settings.wallpaperShowsList, settings.writeMode == .list,
+           settings.lastAppliedDay != today || changed {
+            setWallpaper()
+        }
+    }
+
+    private static func today() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
     }
 
     // MARK: Background image

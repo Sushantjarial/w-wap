@@ -1,12 +1,12 @@
 import SwiftUI
 import WWapCore
 
-/// Left side of the editor: what the wallpaper says. Either typed text or lines from a song.
+/// Left side of the editor: what the wallpaper says.
 struct ContentPanel: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             Picker("", selection: $model.tab) {
                 ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -14,7 +14,8 @@ struct ContentPanel: View {
             .labelsHidden()
 
             switch model.tab {
-            case .write: WritePanel()
+            case .text: TextPanel()
+            case .goals: GoalsPanel()
             case .lyrics: LyricsPanel()
             }
         }
@@ -23,26 +24,206 @@ struct ContentPanel: View {
     }
 }
 
-private struct WritePanel: View {
+private struct FieldLabel: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+    }
+}
+
+private struct TextPanel: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Text").font(.headline)
+            FieldLabel(text: "Text")
             TextEditor(text: $model.settings.text)
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .padding(6)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
-                .frame(minHeight: 200)
+                .frame(minHeight: 220)
 
-            Text("Credit line (optional)").font(.headline).padding(.top, 6)
+            FieldLabel(text: "Credit line (optional)").padding(.top, 8)
             TextField("e.g. — Rumi", text: $model.settings.caption)
                 .textFieldStyle(.roundedBorder)
-            Text("Shown smaller, under the text.")
+        }
+    }
+}
+
+// MARK: Goals
+
+private struct GoalsPanel: View {
+    @EnvironmentObject var model: AppModel
+    @State private var newGoal = ""
+    @FocusState private var addFieldFocused: Bool
+
+    private var list: Binding<ListContent> { $model.settings.list }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                FieldLabel(text: "Title")
+                TextField("e.g. Today's goals", text: list.title)
+                    .textFieldStyle(.roundedBorder)
+                Toggle("Show today's date above the title", isOn: list.showDate)
+                    .toggleStyle(.checkbox)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    FieldLabel(text: "Goals")
+                    Spacer()
+                    Picker("", selection: list.kind) {
+                        Image(systemName: "checklist").help("Checklist").tag(ListKind.checklist)
+                        Image(systemName: "list.bullet").help("Bullets").tag(ListKind.bullets)
+                        Image(systemName: "list.number").help("Numbers").tag(ListKind.numbered)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+
+                VStack(spacing: 0) {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            // Bind each row straight to its item so typing edits it in place.
+                            ForEach($model.settings.list.items) { $item in
+                                GoalRow(item: $item,
+                                        number: (model.settings.list.items.firstIndex { $0.id == item.id } ?? 0) + 1,
+                                        onSubmit: { addFieldFocused = true })
+                                Divider().padding(.leading, 36)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 120, maxHeight: 260)
+
+                    // Type a goal and press Return. The box clears and stays ready for the next one.
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus.circle.fill")
+                            .foregroundStyle(newGoal.isEmpty ? Color.secondary : Color.accentColor)
+                            .font(.system(size: 16))
+                            .frame(width: 18)
+                        TextField("Add a goal…", text: $newGoal)
+                            .textFieldStyle(.plain)
+                            .focused($addFieldFocused)
+                            .onSubmit(addGoal)
+                        if !newGoal.isEmpty {
+                            Button("Add", action: addGoal)
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .background(Color.secondary.opacity(0.06))
+                }
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+
+                if model.settings.list.kind == .checklist, !model.settings.list.items.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("\(model.doneCount) of \(model.settings.list.items.count) done")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Untick all") { model.uncheckAll() }
+                            .disabled(model.doneCount == 0)
+                        Button("Clear done") { model.clearDone() }
+                            .disabled(model.doneCount == 0)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+            }
+
+            if model.settings.list.kind == .checklist {
+                VStack(alignment: .leading, spacing: 6) {
+                    FieldLabel(text: "Options")
+                    Toggle("Hide done goals on the wallpaper", isOn: list.hideDone)
+                    Toggle("Untick everything each morning", isOn: list.resetDaily)
+                }
+                .toggleStyle(.checkbox)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                FieldLabel(text: "Note (optional)")
+                TextField("e.g. Small steps every day.", text: $model.settings.caption)
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+        .onAppear { model.removeBlankItems() }
+        .onDisappear { model.removeBlankItems() }
+    }
+
+    private func addGoal() {
+        if model.addItem(newGoal) { newGoal = "" }
+        addFieldFocused = true
+    }
+}
+
+private struct GoalRow: View {
+    @EnvironmentObject var model: AppModel
+    @Binding var item: ListItem
+    let number: Int
+    let onSubmit: () -> Void
+    @State private var hovering = false
+
+    private var kind: ListKind { model.settings.list.kind }
+    private var crossedOut: Bool { kind == .checklist && item.done }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            marker.frame(width: 18)
+
+            TextField("Goal", text: $item.text)
+                .textFieldStyle(.plain)
+                .strikethrough(crossedOut)
+                .foregroundStyle(crossedOut ? .secondary : .primary)
+                .onSubmit(onSubmit)
+
+            if hovering {
+                HStack(spacing: 6) {
+                    Button { model.moveItem(item.id, by: -1) } label: { Image(systemName: "arrow.up") }
+                        .help("Move up")
+                    Button { model.moveItem(item.id, by: 1) } label: { Image(systemName: "arrow.down") }
+                        .help("Move down")
+                    Button { model.removeItem(item.id) } label: { Image(systemName: "trash") }
+                        .help("Delete")
+                }
+                .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("Move up") { model.moveItem(item.id, by: -1) }
+            Button("Move down") { model.moveItem(item.id, by: 1) }
+            Divider()
+            Button("Delete", role: .destructive) { model.removeItem(item.id) }
+        }
+    }
+
+    @ViewBuilder
+    private var marker: some View {
+        switch kind {
+        case .checklist:
+            Button { model.toggleItem(item.id) } label: {
+                Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(item.done ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(item.done ? "Mark as not done" : "Mark as done")
+        case .bullets:
+            Text("•").foregroundStyle(.secondary)
+        case .numbered:
+            Text("\(number).").monospacedDigit().foregroundStyle(.secondary)
         }
     }
 }

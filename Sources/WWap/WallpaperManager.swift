@@ -5,7 +5,7 @@ import WWapCore
 @MainActor
 final class WallpaperManager {
     struct Request: Equatable {
-        var text: String
+        var content: WallpaperContent
         var caption: String?
         var design: WallpaperDesign
     }
@@ -47,7 +47,7 @@ final class WallpaperManager {
                 width: screen.frame.width * screen.backingScaleFactor,
                 height: screen.frame.height * screen.backingScaleFactor
             )
-            guard let data = WallpaperRenderer.pngData(text: request.text, caption: request.caption, design: request.design, pixelSize: pixels) else {
+            guard let data = WallpaperRenderer.pngData(content: request.content, caption: request.caption, design: request.design, pixelSize: pixels) else {
                 throw WallpaperError.renderFailed
             }
             // A fresh file name each time; macOS caches the image by path.

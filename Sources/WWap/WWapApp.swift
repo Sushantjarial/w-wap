@@ -24,6 +24,15 @@ private struct MenuBarMenu: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        if model.settings.writeMode == .list, !model.checklistItems.isEmpty {
+            let title = model.settings.list.title.trimmingCharacters(in: .whitespaces)
+            Section(title.isEmpty ? "Goals" : title) {
+                ForEach(model.checklistItems) { item in
+                    Toggle(item.text, isOn: Binding(get: { item.done }, set: { _ in model.toggleItem(item.id) }))
+                }
+            }
+            Divider()
+        }
         Button("Open w-wap…") {
             openWindow(id: "editor")
             NSApp.activate(ignoringOtherApps: true)

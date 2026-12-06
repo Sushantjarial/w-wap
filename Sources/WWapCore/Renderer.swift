@@ -2,7 +2,7 @@ import AppKit
 import CoreImage
 import ImageIO
 
-/// Draws a wallpaper: a background (colors or a photo) with a block of text placed on it.
+/// Draws a wallpaper: a background (colors or a photo) with a block of text or a list on it.
 public enum WallpaperRenderer {
     /// Where things land, in pixels with a top-left origin.
     public struct Layout: Equatable {
@@ -13,6 +13,16 @@ public enum WallpaperRenderer {
     }
 
     public static func render(text: String, caption: String? = nil, design: WallpaperDesign, pixelSize: CGSize) -> CGImage? {
+        render(content: .text(text), caption: caption, design: design, pixelSize: pixelSize)
+    }
+
+    public static func render(content: WallpaperContent, caption: String? = nil, design: WallpaperDesign, pixelSize: CGSize) -> CGImage? {
+        renderWithLayout(content: content, caption: caption, design: design, pixelSize: pixelSize).image
+    }
+
+    /// Renders and also returns where the text landed, in one pass (used by the live preview).
+    public static func renderWithLayout(content: WallpaperContent, caption: String? = nil, design: WallpaperDesign,
+                                        pixelSize: CGSize) -> (image: CGImage?, layout: Layout?) {
         let w = Int(pixelSize.width.rounded()), h = Int(pixelSize.height.rounded())
         guard w > 0, h > 0,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -20,13 +30,13 @@ public enum WallpaperRenderer {
                   data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                   space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               )
-        else { return nil }
+        else { return (nil, nil) }
         let size = CGSize(width: w, height: h)
 
         drawBackground(design, in: ctx, size: size, space: space)
 
-        guard let layout = layout(text: text, caption: caption, design: design, pixelSize: size) else {
-            return ctx.makeImage()
+        guard let layout = layout(content: content, caption: caption, design: design, pixelSize: size) else {
+            return (ctx.makeImage(), nil)
         }
 
         NSGraphicsContext.saveGraphicsState()
@@ -35,50 +45,64 @@ public enum WallpaperRenderer {
 
         let style = design.style
         let unit = size.height / 1080
-        let textAttrs = attributes(style: style, size: layout.fontSize, color: style.textColor, unit: unit)
-        NSAttributedString(string: trimmed(text), attributes: textAttrs)
+        body(content, style: style, size: layout.fontSize, unit: unit)
             .draw(with: flip(layout.text, height: size.height), options: [.usesLineFragmentOrigin, .usesFontLeading])
 
         if let captionRect = layout.caption, let caption = trimmedCaption(caption) {
-            let attrs = attributes(style: style, size: captionSize(unit: unit, fontSize: layout.fontSize),
-                                   color: style.textColor.withAlpha(0.65), unit: unit)
-            NSAttributedString(string: caption, attributes: attrs)
+            captionString(caption, content: content, style: style, fontSize: layout.fontSize, unit: unit)
                 .draw(with: flip(captionRect, height: size.height), options: [.usesLineFragmentOrigin, .usesFontLeading])
         }
-        return ctx.makeImage()
+        return (ctx.makeImage(), layout)
     }
 
     public static func pngData(text: String, caption: String? = nil, design: WallpaperDesign, pixelSize: CGSize) -> Data? {
-        guard let image = render(text: text, caption: caption, design: design, pixelSize: pixelSize) else { return nil }
+        pngData(content: .text(text), caption: caption, design: design, pixelSize: pixelSize)
+    }
+
+    public static func pngData(content: WallpaperContent, caption: String? = nil, design: WallpaperDesign, pixelSize: CGSize) -> Data? {
+        guard let image = render(content: content, caption: caption, design: design, pixelSize: pixelSize) else { return nil }
         return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
     }
 
-    /// Works out the font size and where the text block goes. Returns nil for blank text.
     public static func layout(text: String, caption: String?, design: WallpaperDesign, pixelSize size: CGSize) -> Layout? {
-        let body = trimmed(text)
-        guard !body.isEmpty, size.width > 0, size.height > 0 else { return nil }
+        layout(content: .text(text), caption: caption, design: design, pixelSize: size)
+    }
+
+    /// Works out the font size and where the block goes. Returns nil when there's nothing to draw.
+    public static func layout(content: WallpaperContent, caption: String?, design: WallpaperDesign, pixelSize size: CGSize) -> Layout? {
+        guard !content.isEmpty, size.width > 0, size.height > 0 else { return nil }
 
         let style = design.style
         let placement = design.placement
         let unit = size.height / 1080
         let margin = min(size.width, size.height) * 0.05
 
-        let blockWidth = min(max(CGFloat(placement.width) * size.width, size.width * 0.15), size.width - 2 * margin)
+        var blockWidth = min(max(CGFloat(placement.width) * size.width, size.width * 0.15), size.width - 2 * margin)
         let caption = trimmedCaption(caption)
 
-        // Use the requested size, shrinking only if the text wouldn't fit on screen.
+        // Use the requested size, shrinking only if it wouldn't fit on screen.
         let maxHeight = size.height - 2 * margin
         let requested = max(8, CGFloat(style.fontSize) * unit)
-        let fontSize = largestFittingSize(text: body, caption: caption, style: style, width: blockWidth,
+        let fontSize = largestFittingSize(content: content, caption: caption, style: style, width: blockWidth,
                                           maxHeight: maxHeight, unit: unit, max: requested)
 
-        let textAttrs = attributes(style: style, size: fontSize, color: style.textColor, unit: unit)
-        let textHeight = ceil(measure(NSAttributedString(string: body, attributes: textAttrs), width: blockWidth).height)
+        let bodyString = body(content, style: style, size: fontSize, unit: unit)
+        let bodySize = measure(bodyString, width: blockWidth)
+        let textHeight = ceil(bodySize.height)
         var captionHeight: CGFloat = 0
         let gap = fontSize * 0.5
         if let caption {
-            let attrs = attributes(style: style, size: captionSize(unit: unit, fontSize: fontSize), color: style.textColor, unit: unit)
-            captionHeight = ceil(measure(NSAttributedString(string: caption, attributes: attrs), width: blockWidth).height)
+            let cap = captionString(caption, content: content, style: style, fontSize: fontSize, unit: unit)
+            captionHeight = ceil(measure(cap, width: blockWidth).height)
+        }
+        if case .list = content {
+            // Lists are left-aligned, so hug their content; otherwise "center" looks off.
+            var used = ceil(bodySize.width)
+            if let caption {
+                let cap = captionString(caption, content: content, style: style, fontSize: fontSize, unit: unit)
+                used = max(used, ceil(measure(cap, width: blockWidth).width))
+            }
+            blockWidth = min(blockWidth, used + 2)
         }
         let blockHeight = textHeight + (caption == nil ? 0 : gap + captionHeight)
 
@@ -91,22 +115,157 @@ public enum WallpaperRenderer {
         return Layout(fontSize: fontSize, block: block, text: textRect, caption: captionRect)
     }
 
-    // MARK: Text
+    // MARK: Body text
 
-    static func largestFittingSize(text: String, caption: String?, style: WallpaperStyle, width: CGFloat,
+    /// The attributed text for the content at a given font size.
+    static func body(_ content: WallpaperContent, style: WallpaperStyle, size: CGFloat, unit: CGFloat) -> NSAttributedString {
+        switch content {
+        case .text(let text):
+            return NSAttributedString(string: trimmed(text), attributes: attributes(style: style, size: size, color: style.textColor, unit: unit))
+        case .list(let list, let date):
+            return listString(list, date: date, style: style, size: size, unit: unit)
+        }
+    }
+
+    static func listString(_ list: ListContent, date: Date, style: WallpaperStyle, size: CGFloat, unit: CGFloat) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        func paragraph(_ configure: (NSMutableParagraphStyle) -> Void) -> NSMutableParagraphStyle {
+            let p = NSMutableParagraphStyle()
+            p.alignment = .left
+            p.lineHeightMultiple = 1.08
+            p.lineBreakMode = .byWordWrapping
+            configure(p)
+            return p
+        }
+        func append(_ string: String, _ attrs: [NSAttributedString.Key: Any]) {
+            out.append(NSAttributedString(string: string, attributes: attrs))
+        }
+
+        let title = list.title.trimmingCharacters(in: .whitespaces)
+        let items = list.visibleItems
+
+        if list.showDate {
+            var attrs = attributes(style: style, size: size * 0.42, color: style.textColor.withAlpha(0.6), unit: unit)
+            attrs[.kern] = size * 0.42 * 0.08
+            attrs[.paragraphStyle] = paragraph { $0.paragraphSpacing = size * 0.12 }
+            append(dateLabel(date).uppercased() + "\n", attrs)
+        }
+        if !title.isEmpty {
+            var attrs = attributes(style: style, size: size * 1.3, color: style.textColor, unit: unit)
+            attrs[.paragraphStyle] = paragraph { $0.paragraphSpacing = size * 0.45 }
+            append(title + "\n", attrs)
+        }
+
+        let markerFont = style.font(size: size)
+        let markerWidth: CGFloat
+        switch list.kind {
+        case .checklist: markerWidth = size * 0.82
+        case .bullets: markerWidth = ("•" as NSString).size(withAttributes: [.font: markerFont]).width
+        case .numbered:
+            markerWidth = (1...max(items.count, 1)).map { ("\($0)." as NSString).size(withAttributes: [.font: markerFont]).width }.max() ?? size
+        }
+        let indent = ceil(markerWidth + size * 0.5)
+
+        for (i, item) in items.enumerated() {
+            let color = item.done ? style.textColor.withAlpha(0.45) : style.textColor
+            var attrs = attributes(style: style, size: size, color: color, unit: unit)
+            attrs[.paragraphStyle] = paragraph {
+                $0.tabStops = [NSTextTab(textAlignment: .left, location: indent)]
+                $0.headIndent = indent
+                $0.paragraphSpacing = size * 0.32
+            }
+            var markerAttrs = attrs
+            markerAttrs.removeValue(forKey: .strikethroughStyle)
+
+            switch list.kind {
+            case .checklist:
+                markerAttrs[.foregroundColor] = style.textColor.withAlpha(item.done ? 0.7 : 0.85).nsColor
+                out.append(checkbox(done: item.done, size: size, color: style.textColor.withAlpha(item.done ? 0.7 : 0.85), font: markerFont, attrs: markerAttrs))
+            case .bullets:
+                append("•", markerAttrs)
+            case .numbered:
+                append("\(i + 1).", markerAttrs)
+            }
+            append("\t", markerAttrs)
+
+            if item.done {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                attrs[.strikethroughColor] = color.nsColor
+            }
+            let text = item.text.trimmingCharacters(in: .whitespaces)
+            append(text + (i == items.count - 1 ? "" : "\n"), attrs)
+        }
+
+        // Drop a trailing newline when there are no items under the title/date.
+        if items.isEmpty, out.string.hasSuffix("\n") {
+            out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1))
+        }
+        return out
+    }
+
+    /// A circle or a ticked circle, drawn from SF Symbols in the text color.
+    private static let symbolCache = NSCache<NSString, NSImage>()
+
+    static func checkbox(done: Bool, size: CGFloat, color: RGBA, font: NSFont, attrs: [NSAttributedString.Key: Any]) -> NSAttributedString {
+        let name = done ? "checkmark.circle.fill" : "circle"
+        let key = "\(name)|\(Int(size * 10))|\(color.r),\(color.g),\(color.b),\(color.a)" as NSString
+        var image = symbolCache.object(forKey: key)
+        if image == nil {
+            let config = NSImage.SymbolConfiguration(pointSize: size * 0.8, weight: .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [color.nsColor]))
+            image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+            if let image { symbolCache.setObject(image, forKey: key) }
+        }
+        guard let image else {
+            return NSAttributedString(string: done ? "✓" : "○", attributes: attrs)
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        let side = size * 0.82
+        // Center the circle on the text's x-height.
+        attachment.bounds = CGRect(x: 0, y: (font.xHeight - side) / 2, width: side, height: side)
+        let result = NSMutableAttributedString(attachment: attachment)
+        result.addAttributes(attrs.filter { $0.key != .font }, range: NSRange(location: 0, length: result.length))
+        return result
+    }
+
+    static func dateLabel(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate("EEEEdMMMM")
+        return formatter.string(from: date)
+    }
+
+    static func captionString(_ caption: String, content: WallpaperContent, style: WallpaperStyle, fontSize: CGFloat, unit: CGFloat) -> NSAttributedString {
+        var attrs = attributes(style: style, size: captionSize(unit: unit, fontSize: fontSize), color: style.textColor.withAlpha(0.65), unit: unit)
+        if case .list = content, let p = (attrs[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
+            p.alignment = .left
+            attrs[.paragraphStyle] = p
+        }
+        return NSAttributedString(string: caption, attributes: attrs)
+    }
+
+    static func largestFittingSize(content: WallpaperContent, caption: String?, style: WallpaperStyle, width: CGFloat,
                                    maxHeight: CGFloat, unit: CGFloat, max: CGFloat) -> CGFloat {
-        let words = Set(text.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        let words: Set<String>
+        let wordWidth: CGFloat
+        switch content {
+        case .text(let text):
+            words = Set(text.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+            wordWidth = width
+        case .list(let list, _):
+            words = Set((list.visibleItems.map(\.text) + [list.title]).flatMap { $0.split(whereSeparator: { $0.isWhitespace }) }.map(String.init))
+            wordWidth = width * 0.8   // leave room for the marker column and the bigger title
+        }
 
         func fits(_ size: CGFloat) -> Bool {
             let attrs = attributes(style: style, size: size, color: style.textColor, unit: unit)
             // Don't let a single word get broken mid-word.
-            for word in words where (word as NSString).size(withAttributes: attrs).width > width {
+            for word in words where (word as NSString).size(withAttributes: attrs).width > wordWidth {
                 return false
             }
-            var height = measure(NSAttributedString(string: text, attributes: attrs), width: width).height
+            var height = measure(body(content, style: style, size: size, unit: unit), width: width).height
             if let caption {
-                let captionAttrs = attributes(style: style, size: captionSize(unit: unit, fontSize: size), color: style.textColor, unit: unit)
-                height += size * 0.5 + measure(NSAttributedString(string: caption, attributes: captionAttrs), width: width).height
+                height += size * 0.5 + measure(captionString(caption, content: content, style: style, fontSize: size, unit: unit), width: width).height
             }
             return height <= maxHeight
         }
